@@ -1697,6 +1697,23 @@ class Pan123Tool:
         self.core = core
         self.config_file = config_file
 
+    @staticmethod
+    def _safe_component(name: Any, fallback: str = "unnamed_download") -> str:
+        """把来自服务端的 FileName 净化为单个本地路径组件。
+
+        云盘返回的名称属于外部输入，可能含 ``../``、绝对路径或 Windows
+        非法字符。文件下载路径一直有这层防护，但目录下载路径此前直接
+        ``os.path.join(save_dir, FileName)``，形成 CWE-22 路径穿越。
+        文件与目录统一走这里，避免两处实现再次分叉。
+        """
+        text = str(name or "")
+        # 同时兼容 POSIX 与 Windows 分隔符（Linux 上 os.path.basename 不认反斜杠）
+        base = os.path.basename(text.replace("\\", "/"))
+        base = re.sub(r'[<>:"|?*]', '_', base)
+        if not base or base in (".", "..") or base.startswith("."):
+            return fallback
+        return base
+
     def load_config_from_file(self) -> dict[str, Any]:
         """从配置文件加载账号信息、Token 及协议设置。
 
@@ -1848,13 +1865,10 @@ class Pan123Tool:
         os.makedirs(save_dir, exist_ok=True)
         
         # 路径穿越防护：确保文件名不包含路径分隔符或上级目录引用 (CWE-22)
-        file_name = os.path.basename(file_name)  # 去除路径组件
-        file_name = re.sub(r'[<>:"|?*]', '_', file_name)  # 去除 Windows 非法字符
-        if not file_name or file_name.startswith('.'):
-            file_name = 'unnamed_download'
-        
+        file_name = self._safe_component(file_name)
+
         full_path = os.path.join(save_dir, file_name)
-        
+
         # 二次校验：确保最终路径仍在 save_dir 内
         if not os.path.commonpath([os.path.abspath(full_path), os.path.abspath(save_dir)]) == os.path.abspath(save_dir):
             return make_result(-1, "文件名包含非法路径字符")
@@ -1872,6 +1886,11 @@ class Pan123Tool:
         temp_path = full_path + ".123pan"
         try:
             resp = requests.get(url, stream=True, timeout=TIMEOUT_DOWNLOAD)
+            # stream=True 时 requests 不会因 4xx/5xx 抛异常；不显式检查就会把
+            # 错误页（HTML）当成文件内容落盘，并 rename 成目标文件返回「下载完成」。
+            if resp.status_code >= 400:
+                resp.close()
+                return make_result(-1, f"下载失败: HTTP {resp.status_code}")
             # 安全解析 Content-Length：畸形值（非数字/负数）回退为 0，
             # 防止 ValueError 导致下载崩溃 (CWE-755)
             try:
@@ -1931,7 +1950,12 @@ class Pan123Tool:
         if directory["Type"] != 1:
             return make_result(-1, "不是文件夹")
 
-        target_dir = os.path.join(save_dir, directory["FileName"])
+        # 与 download_url 一致：云端 FileName 是外部输入，必须先净化为单个
+        # 路径组件，否则 "../xxx" 或绝对路径会直接写出 save_dir (CWE-22)。
+        folder_name = self._safe_component(directory.get("FileName"), "unnamed_folder")
+        target_dir = os.path.join(save_dir, folder_name)
+        if not os.path.commonpath([os.path.abspath(target_dir), os.path.abspath(save_dir)]) == os.path.abspath(save_dir):
+            return make_result(-1, "目录名包含非法路径字符")
         os.makedirs(target_dir, exist_ok=True)
 
         r = self.core.list_dir_all(parent_id=directory["FileId"])
